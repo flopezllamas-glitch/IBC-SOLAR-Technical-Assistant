@@ -1,65 +1,62 @@
-import os,re,time,unicodedata,json
-from flask import Flask,jsonify,request
+import os,re,json,time,unicodedata
+from flask import Flask,request,jsonify
 from flask_cors import CORS
 import boto3
 from botocore.config import Config
 app=Flask(__name__)
 CORS(app,resources={r'/api/ask':{'origins':['https://flopezllamas-glitch.github.io']}})
-MODELS=['SUN2000-3K-LB0','SUN2000-3.68K-LB0','SUN2000-4K-LB0','SUN2000-4.6K-LB0','SUN2000-5K-LB0','SUN2000-6K-LB0']
 MANUAL='Serie SUN2000-(3K-6K)-LB0 Manual del usuario, ed. 07 (30/06/2026)'
+MODELS=['SUN2000-3K-LB0','SUN2000-3.68K-LB0','SUN2000-4K-LB0','SUN2000-4.6K-LB0','SUN2000-5K-LB0','SUN2000-6K-LB0']
 CACHE={'data':None,'until':0}
-STOP={'cual','como','donde','para','sobre','tiene','esta','este','son','del','los','las','una','uno','que','con','por','modelo','sun2000','huawei','inversor','cuanto','cuantos','puede','debe','hacer','hay','indica'}
 def norm(s):
  s=unicodedata.normalize('NFKD',str(s).lower());return ''.join(c for c in s if not unicodedata.combining(c))
-def tokens(s):return {x for x in re.findall(r'[a-z0-9]{3,}',norm(s)) if x not in STOP}
-def index():
+def get_index():
  if CACHE['data'] and time.time()<CACHE['until']:return CACHE['data']
- s3=boto3.client('s3',endpoint_url=os.environ['B2_ENDPOINT'],aws_access_key_id=os.environ['B2_KEY_ID'],aws_secret_access_key=os.environ['B2_APPLICATION_KEY'],config=Config(signature_version='s3v4',connect_timeout=5,read_timeout=12,retries={'max_attempts':2}))
- obj=s3.get_object(Bucket=os.environ.get('B2_BUCKET_NAME','ibc-solar-manuales-privado'),Key='indice_huawei_v5_privado.json')
+ client=boto3.client('s3',endpoint_url=os.environ['B2_ENDPOINT'],aws_access_key_id=os.environ['B2_KEY_ID'],aws_secret_access_key=os.environ['B2_APPLICATION_KEY'],config=Config(signature_version='s3v4',connect_timeout=5,read_timeout=12,retries={'max_attempts':2}))
+ obj=client.get_object(Bucket=os.environ.get('B2_BUCKET_NAME','ibc-solar-manuales-privado'),Key='indice_huawei_v5_privado.json')
  if obj['ContentLength']>3000000:raise ValueError('Index too large')
  data=json.loads(obj['Body'].read(3000001))
  if data.get('schema')!=1 or len(data.get('pages',[]))!=121:raise ValueError('Invalid index')
- CACHE.update(data=data,until=time.time()+300)
- return data
+ CACHE.update(data=data,until=time.time()+300);return data
 @app.get('/')
-def home():return jsonify(status='online',mode='v5_busqueda_paginas',storage='Backblaze B2')
+def home():return jsonify(status='online',mode='v5.1_busqueda_contextual')
 @app.get('/health')
-def health():return jsonify(status='ok',version='5')
+def health():return jsonify(status='ok',version='5.1')
 @app.post('/api/ask')
 def ask():
  d=request.get_json(silent=True) or {}
  if not isinstance(d,dict) or any(not isinstance(d.get(k),str) or not d[k].strip() for k in ('product','manufacturer','model','question')):return jsonify(error='Faltan campos obligatorios'),400
- model=d['model'].strip().upper();q=d['question'].strip()
- if len(q)>350:return jsonify(error='Consulta demasiado larga'),400
+ model=d['model'].strip().upper();q=norm(d['question'])
+ if len(q)>350:return jsonify(error='Pregunta demasiado larga'),400
  if model not in MODELS or norm(d['manufacturer'])!='huawei' or norm(d['product']) not in ('inversor','inverter'):return jsonify(status='unverified',answer='No existe documentación aprobada para el modelo seleccionado.',source=None)
- # Exact model-column facts, manually checked against PDF original.
- if 'potencia' in norm(q) and any(t in norm(q) for t in ('nominal','salida')) and not any(t in norm(q) for t in ('entrada','aparente','activa maxima','isla')):
-  values=dict(zip(MODELS,['3000 W','3680 W','4000 W','4600 W','5000 W','6000 W']))
-  return jsonify(status='documented',answer=f'{model}: potencia de salida nominal = {values[model]}.',source={'manual':MANUAL,'page':89,'pdf_page':96,'section':'9 Especificaciones técnicas'})
- try:data=index()
+ if 'potencia' in q and ('nominal' in q or 'salida' in q) and not any(x in q for x in ('entrada','aparente','activa maxima','isla')):
+  value=dict(zip(MODELS,['3000 W','3680 W','4000 W','4600 W','5000 W','6000 W']))[model]
+  return jsonify(status='documented',answer=f'{model}: potencia de salida nominal = {value}.',source={'manual':MANUAL,'page':89,'pdf_page':96,'section':'9 Especificaciones técnicas'})
+ if re.search(r'\b(led|indicador|indicadores|luces|luz)\b',q) and any(x in q for x in ('rojo','roja','parpade','fallo')):
+  page=77
+  if 'parpade' in q or 'intermitente' in q:answer='El parpadeo rojo rápido indica una alarma de entorno CC o CA según el indicador. Indica si es LED1 o LED2 y el código de alarma para concretar.'
+  elif 'tres' in q or 'led3' in q or 'todos' in q:
+   page=78;answer='Si LED1, LED2 y LED3 están en rojo fijo, el manual indica un defecto de hardware y sustitución del inversor. Contacta con soporte técnico cualificado.'
+  else:answer='LED1 y LED2 en rojo fijo indican un fallo. El parpadeo rojo rápido indica una alarma de entorno CC o CA. ¿Qué LED está rojo y es fijo o intermitente?'
+  return jsonify(status='documented',answer=answer,source={'manual':MANUAL,'page':page,'pdf_page':page+7,'section':'7.1 Tabla 7-1 Indicadores LED'},next_step='No manipules el equipo energizado; consulta a personal cualificado.')
+ try:pages=get_index()['pages']
  except Exception:
-  app.logger.exception('V5 private index unavailable')
-  return jsonify(status='unavailable',answer='No está disponible el índice privado V5. Comprueba que se haya subido a Backblaze.',source=None),503
- ts=tokens(q)
- if not ts:return jsonify(status='unverified',answer='Especifica el dato técnico que necesitas consultar.',source=None)
- ranked=[]
- for page in data['pages']:
-  number=page['pdf_page']
-  if number<8:continue
-  text=page['text']
-  # rank short blocks, not entire pages
-  blocks=re.split(r'\n\s*\n',text)
-  if len(blocks)<2:blocks=[text[i:i+750] for i in range(0,len(text),600)]
-  for block in blocks:
-   words=tokens(block)
-   hits=len(ts & words)
-   if hits<max(1,min(2,len(ts))):continue
-   # shared-model tables cannot be safely interpreted as model-specific values
-   multi=bool(re.search(r'SUN2000\s*[-–]?\s*(?:3K|4K|5K|6K)',block,re.I)) and len(re.findall(r'SUN2000\s*[-–]?\s*(?:3K|4K|5K|6K)',block,re.I))>1
-   score=hits*5+sum(1 for w in ts if w in norm(block)) - (6 if multi else 0)
-   ranked.append((score,page,block,multi))
- if not ranked:return jsonify(status='unverified',answer='No se ha localizado una sección suficientemente relacionada en el manual. No puedo confirmar la respuesta.',source=None)
- ranked.sort(key=lambda x:-x[0]);score,page,block,multi=ranked[0]
- # Only show brief search location, not fabricated technical answer or lengthy copyrighted passage.
- heading=' '.join(block.split())[:170]
- return jsonify(status='partial',answer=('He localizado una sección relacionada en el manual, pero no puedo confirmar automáticamente una especificación para este modelo.' if multi else 'He localizado información relacionada. Comprueba la sección indicada antes de aplicar el dato técnico.'),documented_information=heading,source={'manual':MANUAL,'page':page['printed_page'],'pdf_page':page['pdf_page'],'verification':'localización documental; valor no validado'},next_step='Para una respuesta técnica exacta, verifica el dato en el PDF original o contacta con soporte técnico.')
+  app.logger.exception('Private index unavailable')
+  return jsonify(status='unavailable',answer='No se puede consultar el índice privado V5 de Backblaze.',source=None),503
+ stop={'como','cual','para','sobre','tiene','este','esta','modelo','huawei','sun2000','inversor','donde','indica','significa','puedo','hacer'}
+ terms={x for x in re.findall(r'[a-z0-9]{4,}',q) if x not in stop}
+ if not terms:return jsonify(status='unverified',answer='Especifica el dato técnico que deseas consultar.',source=None)
+ hits=[]
+ for p in pages[7:]:
+  text=p.get('text','');low=norm(text)
+  # page-level ranking; prevent safety boilerplate from winning unrelated queries
+  matched={t for t in terms if re.search(r'\b'+re.escape(t)+r'\b',low)}
+  score=len(matched)*10
+  if score<10:continue
+  if p['pdf_page']<21 and not any(t in q for t in ('seguridad','peligro','riesgo')):score-=15
+  if p['pdf_page'] in (6,7):score-=20
+  hits.append((score,p))
+ if not hits:return jsonify(status='unverified',answer='No he encontrado una sección suficientemente relevante para confirmar la respuesta.',source=None)
+ hits.sort(key=lambda x:-x[0]);score,p=hits[0]
+ if score<10:return jsonify(status='unverified',answer='No hay evidencia suficiente en el índice para responder con seguridad.',source=None)
+ return jsonify(status='partial',answer='He localizado una página relacionada, pero el valor o procedimiento requiere comprobación en el manual original.',source={'manual':MANUAL,'page':p.get('printed_page'),'pdf_page':p['pdf_page'],'verification':'localización; contenido no validado'},next_step='Comprueba la página indicada en el PDF o contacta con soporte técnico.')
