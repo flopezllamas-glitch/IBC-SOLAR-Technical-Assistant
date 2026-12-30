@@ -72,8 +72,14 @@ def ask():
     terms = [t for t in re.findall(r'[a-z0-9]{4,}', normalize(question)) if t not in {'para','como','cual','tiene','sobre','esta','este','quiero','puedo','inversor','huawei','sun2000','modelo'}]
     if not terms:
         return jsonify(status='unverified', answer='Especifica el dato técnico que necesitas consultar.', source=None)
-    # Word extraction does not preserve reliable PDF page boundaries. Do not invent page citations.
+    # V3: avoid cross-model claims from Word-converted tables.
+    # A paragraph mentioning several models is NEVER acceptable evidence.
+    # Page references are not recoverable reliably from this Word index.
+    all_models = re.compile(r'SUN2000\s*[-–]?\s*(?:3\.68K|4\.6K|3K|4K|5K|6K)\s*[-–]?\s*LB0', re.I)
+    short_models = re.compile(r'(?<![A-Za-z0-9])(?:3\.68K|4\.6K|3K|4K|5K|6K)\s*[:：]', re.I)
+    selected_short = model.split('-')[1]
     matches = []
+    rejected_ambiguous = False
     for doc in docs:
         if not isinstance(doc, dict):
             continue
@@ -81,21 +87,40 @@ def ask():
         if 'sun2000' not in normalize(name) or 'lb0' not in normalize(name):
             continue
         text = str(doc.get('texto', ''))
-        # Segment Word text into paragraphs. No long verbatim passages returned.
         for paragraph in re.split(r'[\r\n]+', text):
             para = ' '.join(paragraph.split())
-            if not 35 <= len(para) <= 550:
+            if not 25 <= len(para) <= 700:
                 continue
-            norm = normalize(para)
+            # Word OCR/conversion artifacts are stripped for display, not interpreted.
+            clean = re.sub(r'[\u25a0-\u25ff\ufffd\u0000-\u001f]', ' ', para)
+            clean = ' '.join(clean.split())
+            norm = normalize(clean)
             score = sum(1 for term in set(terms) if term in norm)
-            if score >= min(2, len(set(terms))):
-                matches.append((score, name, para))
+            if score < min(2, len(set(terms))):
+                continue
+            mentioned = {m.group(0).upper().replace(' ', '').replace('–', '-') for m in all_models.finditer(clean)}
+            short = {m.group(0).split(':')[0].strip().upper() for m in short_models.finditer(clean)}
+            # No selected-model isolation in a shared table row or model-free paragraph.
+            if len(mentioned) > 1 or len(short) > 1 or (mentioned and model not in mentioned) or (short and selected_short not in short):
+                rejected_ambiguous = True
+                continue
+            if model not in mentioned and selected_short not in short:
+                continue
+            # Never present a broken row with unreadable glyphs as evidence.
+            if len(clean) < len(para) * .9:
+                rejected_ambiguous = True
+                continue
+            matches.append((score, name, clean))
     if not matches:
-        return jsonify(status='unverified', answer='No encuentro una coincidencia suficientemente clara en el índice. No puedo confirmar una respuesta con este manual.', source=None)
+        reason = ('El índice contiene tablas o fragmentos que mezclan modelos y no permiten aislar '
+                  'el dato del equipo seleccionado.' if rejected_ambiguous else
+                  'No he encontrado una referencia inequívoca al modelo y dato consultados.')
+        return jsonify(status='unverified', answer=reason + ' No puedo confirmar la especificación.',
+                       source=None, next_step='Comprueba la tabla del modelo exacto en el PDF original o contacta con soporte técnico.')
     matches.sort(key=lambda m: (-m[0], len(m[2])))
-    # Search evidence only; Word conversion may scramble technical tables, so no inferred values.
     _, filename, excerpt = matches[0]
-    return jsonify(status='partial', answer='He localizado información relacionada, pero no puedo verificar automáticamente la respuesta exacta ni la página original.',
-                   documented_information=excerpt[:220], unverified='Interpretación técnica y número de página pendiente de validación',
+    return jsonify(status='partial',
+                   answer='He encontrado un fragmento asociado al modelo seleccionado, pero la conversión con Word no permite verificar automáticamente el valor ni la página original.',
+                   documented_information=excerpt[:220],
                    source={'manual': filename, 'page': None, 'verification': 'pendiente'},
-                   next_step='Verifica el dato en el PDF original o contacta con soporte técnico.')
+                   next_step='Comprueba el dato y la página en el PDF original antes de utilizarlo técnicamente.')
