@@ -1,4 +1,5 @@
-import os,re,json,time,unicodedata
+import os,re,json,time,unicodedata,hmac,threading
+from collections import defaultdict,deque
 from flask import Flask,request,jsonify
 from flask_cors import CORS
 import boto3
@@ -8,6 +9,8 @@ CORS(app,resources={r'/api/ask':{'origins':['https://flopezllamas-glitch.github.
 MANUAL='Serie SUN2000-(3K-6K)-LB0 Manual del usuario, ed. 07 (30/06/2026)'
 MODELS=['SUN2000-3K-LB0','SUN2000-3.68K-LB0','SUN2000-4K-LB0','SUN2000-4.6K-LB0','SUN2000-5K-LB0','SUN2000-6K-LB0']
 CACHE={'data':None,'until':0}
+RATE=defaultdict(deque)
+LOCK=threading.Lock()
 def norm(s):
  s=unicodedata.normalize('NFKD',str(s).lower());return ''.join(c for c in s if not unicodedata.combining(c))
 def get_index():
@@ -24,6 +27,19 @@ def home():return jsonify(status='online',mode='v5.1_busqueda_contextual')
 def health():return jsonify(status='ok',version='5.1')
 @app.post('/api/ask')
 def ask():
+ # Private pilot: server-side shared access code; never store in GitHub.
+ secret=os.getenv('PILOT_ACCESS_CODE','')
+ supplied=request.headers.get('X-Pilot-Code','')
+ if len(secret)<16 or not hmac.compare_digest(supplied,secret):
+  return jsonify(error='Acceso no autorizado. Introduce el código de pruebas.'),401
+ # In-memory limiter: per instance, not a substitute for gateway limits.
+ ip=request.remote_addr or 'unknown'
+ now=time.monotonic()
+ with LOCK:
+  history=RATE[ip]
+  while history and now-history[0]>60:history.popleft()
+  if len(history)>=12:return jsonify(error='Demasiadas consultas. Espera un minuto.'),429
+  history.append(now)
  d=request.get_json(silent=True) or {}
  if not isinstance(d,dict) or any(not isinstance(d.get(k),str) or not d[k].strip() for k in ('product','manufacturer','model','question')):return jsonify(error='Faltan campos obligatorios'),400
  model=d['model'].strip().upper();q=norm(d['question'])
@@ -60,3 +76,10 @@ def ask():
  hits.sort(key=lambda x:-x[0]);score,p=hits[0]
  if score<10:return jsonify(status='unverified',answer='No hay evidencia suficiente en el índice para responder con seguridad.',source=None)
  return jsonify(status='partial',answer='He localizado una página relacionada, pero el valor o procedimiento requiere comprobación en el manual original.',source={'manual':MANUAL,'page':p.get('printed_page'),'pdf_page':p['pdf_page'],'verification':'localización; contenido no validado'},next_step='Comprueba la página indicada en el PDF o contacta con soporte técnico.')
+
+@app.after_request
+def headers(response):
+ response.headers['Cache-Control']='no-store'
+ response.headers['X-Content-Type-Options']='nosniff'
+ response.headers['Referrer-Policy']='no-referrer'
+ return response
