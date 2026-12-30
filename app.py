@@ -1,126 +1,52 @@
-import os, re, time, unicodedata
-from flask import Flask, jsonify, request
-import boto3
-from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+import os,re,time,unicodedata
+from flask import Flask,jsonify,request
 from flask_cors import CORS
-
-app = Flask(__name__)
-CORS(app, resources={r'/api/ask': {'origins': ['https://flopezllamas-glitch.github.io']}})
-BUCKET = os.getenv('B2_BUCKET_NAME', 'ibc-solar-manuales-privado')
-OBJECT = 'indice_word_local.json'
-CACHE = {'until': 0, 'data': None}
-
-
-def normalize(text):
-    text = unicodedata.normalize('NFKD', str(text).lower())
-    return ''.join(c for c in text if not unicodedata.combining(c))
-
-
-def get_documents():
-    if CACHE['data'] is not None and time.time() < CACHE['until']:
-        return CACHE['data']
-    required = ('B2_KEY_ID', 'B2_APPLICATION_KEY', 'B2_ENDPOINT')
-    if not all(os.getenv(k) for k in required):
-        raise RuntimeError('Configuracion privada incompleta')
-    s3 = boto3.client('s3', endpoint_url=os.environ['B2_ENDPOINT'],
-                      aws_access_key_id=os.environ['B2_KEY_ID'],
-                      aws_secret_access_key=os.environ['B2_APPLICATION_KEY'],
-                      config=Config(signature_version='s3v4', connect_timeout=5, read_timeout=10, retries={'max_attempts': 2}))
-    response = s3.get_object(Bucket=BUCKET, Key=OBJECT)
-    if response['ContentLength'] > 3_000_000:
-        raise ValueError('Indice demasiado grande')
-    import json
-    data = json.loads(response['Body'].read(3_000_001))
-    if not isinstance(data, list):
-        raise ValueError('Formato de indice inesperado')
-    CACHE.update(data=data, until=time.time() + 300)
-    return data
-
-
+app=Flask(__name__)
+CORS(app,resources={r'/api/ask':{'origins':['https://flopezllamas-glitch.github.io']}})
+MODELS=['SUN2000-3K-LB0','SUN2000-3.68K-LB0','SUN2000-4K-LB0','SUN2000-4.6K-LB0','SUN2000-5K-LB0','SUN2000-6K-LB0']
+MANUAL='Huawei Serie SUN2000-(3K-6K)-LB0, Manual del usuario, edición 07 (30/06/2026)'
+# Facts transcribed from the original PDF, verified by model/column and printed page.
+SPECS={
+ 'potencia_salida_nominal':dict(zip(MODELS,['3000 W','3680 W','4000 W','4600 W','5000 W','6000 W'])),
+ 'potencia_activa_maxima':dict(zip(MODELS,['3300 W','3680 W','4400 W','5000 W','5500 W','6600 W'])),
+ 'corriente_salida_maxima':dict(zip(MODELS,['15.0 A','16.0 A','20.0 A','23.0 A','25.0 A','30.0 A'])),
+ 'potencia_entrada_cc_recomendada':dict(zip(MODELS,['4500 W','5520 W','6000 W','6900 W','7500 W','9000 W'])),
+}
+LABELS={'potencia_salida_nominal':('Potencia de salida nominal',89),'potencia_activa_maxima':('Potencia activa máxima (cosφ = 1)',89),'corriente_salida_maxima':('Corriente de salida máxima',89),'potencia_entrada_cc_recomendada':('Potencia de CC de entrada máxima recomendada',87)}
+SHARED={'ip':('Grado de protección IP','IP66',93),'mppt':('Cantidad de circuitos MPPT','2',88),'tension_cc':('Voltaje máximo de entrada de CC','600 V',87)}
+def norm(s):
+ s=unicodedata.normalize('NFKD',str(s).lower());return ''.join(c for c in s if not unicodedata.combining(c))
+def source(page):return {'manual':MANUAL,'page':page,'pdf_page':page+7,'section':'9 Especificaciones técnicas','verification':'tabla original'}
 @app.get('/')
-def home():
-    return jsonify(status='online', mode='busqueda_documental_sin_ia', storage='Backblaze B2', ready_for_queries=True)
-
-
+def home():return jsonify(status='online',mode='v4_datos_verificados_pdf',documentation_connected='fichas_estructuradas',source=MANUAL)
 @app.get('/health')
-def health():
-    return jsonify(status='ok')
-
-
+def health():return jsonify(status='ok',version='4')
 @app.post('/api/ask')
 def ask():
-    payload = request.get_json(silent=True) or {}
-    if not isinstance(payload, dict):
-        return jsonify(error='Solicitud no valida'), 400
-    for field in ('product', 'manufacturer', 'model', 'question'):
-        if not isinstance(payload.get(field), str) or not payload[field].strip():
-            return jsonify(error='Faltan campos obligatorios'), 400
-    question = payload['question'].strip()
-    if not 3 <= len(question) <= 350:
-        return jsonify(error='Consulta demasiado corta o larga'), 400
-    if normalize(payload['manufacturer']) != 'huawei' or normalize(payload['product']) not in ('inversor', 'inverter'):
-        return jsonify(status='unverified', answer='Solo se ha preparado documentación de inversores Huawei para esta prueba.', source=None)
-    model = payload['model'].strip().upper()
-    if not re.fullmatch(r'SUN2000-(3K|3\.68K|4K|4\.6K|5K|6K)-LB0', model):
-        return jsonify(status='unverified', answer='No hay documentación validada para ese modelo.', source=None)
-    try:
-        docs = get_documents()
-    except (BotoCoreError, ClientError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        app.logger.warning('Document storage unavailable: %s', type(exc).__name__)
-        return jsonify(status='unavailable', answer='El índice privado no está disponible. Contacta con soporte técnico.', source=None), 503
-    terms = [t for t in re.findall(r'[a-z0-9]{4,}', normalize(question)) if t not in {'para','como','cual','tiene','sobre','esta','este','quiero','puedo','inversor','huawei','sun2000','modelo'}]
-    if not terms:
-        return jsonify(status='unverified', answer='Especifica el dato técnico que necesitas consultar.', source=None)
-    # V3: avoid cross-model claims from Word-converted tables.
-    # A paragraph mentioning several models is NEVER acceptable evidence.
-    # Page references are not recoverable reliably from this Word index.
-    all_models = re.compile(r'SUN2000\s*[-–]?\s*(?:3\.68K|4\.6K|3K|4K|5K|6K)\s*[-–]?\s*LB0', re.I)
-    short_models = re.compile(r'(?<![A-Za-z0-9])(?:3\.68K|4\.6K|3K|4K|5K|6K)\s*[:：]', re.I)
-    selected_short = model.split('-')[1]
-    matches = []
-    rejected_ambiguous = False
-    for doc in docs:
-        if not isinstance(doc, dict):
-            continue
-        name = str(doc.get('archivo', ''))
-        if 'sun2000' not in normalize(name) or 'lb0' not in normalize(name):
-            continue
-        text = str(doc.get('texto', ''))
-        for paragraph in re.split(r'[\r\n]+', text):
-            para = ' '.join(paragraph.split())
-            if not 25 <= len(para) <= 700:
-                continue
-            # Word OCR/conversion artifacts are stripped for display, not interpreted.
-            clean = re.sub(r'[\u25a0-\u25ff\ufffd\u0000-\u001f]', ' ', para)
-            clean = ' '.join(clean.split())
-            norm = normalize(clean)
-            score = sum(1 for term in set(terms) if term in norm)
-            if score < min(2, len(set(terms))):
-                continue
-            mentioned = {m.group(0).upper().replace(' ', '').replace('–', '-') for m in all_models.finditer(clean)}
-            short = {m.group(0).split(':')[0].strip().upper() for m in short_models.finditer(clean)}
-            # No selected-model isolation in a shared table row or model-free paragraph.
-            if len(mentioned) > 1 or len(short) > 1 or (mentioned and model not in mentioned) or (short and selected_short not in short):
-                rejected_ambiguous = True
-                continue
-            if model not in mentioned and selected_short not in short:
-                continue
-            # Never present a broken row with unreadable glyphs as evidence.
-            if len(clean) < len(para) * .9:
-                rejected_ambiguous = True
-                continue
-            matches.append((score, name, clean))
-    if not matches:
-        reason = ('El índice contiene tablas o fragmentos que mezclan modelos y no permiten aislar '
-                  'el dato del equipo seleccionado.' if rejected_ambiguous else
-                  'No he encontrado una referencia inequívoca al modelo y dato consultados.')
-        return jsonify(status='unverified', answer=reason + ' No puedo confirmar la especificación.',
-                       source=None, next_step='Comprueba la tabla del modelo exacto en el PDF original o contacta con soporte técnico.')
-    matches.sort(key=lambda m: (-m[0], len(m[2])))
-    _, filename, excerpt = matches[0]
-    return jsonify(status='partial',
-                   answer='He encontrado un fragmento asociado al modelo seleccionado, pero la conversión con Word no permite verificar automáticamente el valor ni la página original.',
-                   documented_information=excerpt[:220],
-                   source={'manual': filename, 'page': None, 'verification': 'pendiente'},
-                   next_step='Comprueba el dato y la página en el PDF original antes de utilizarlo técnicamente.')
+ d=request.get_json(silent=True) or {}
+ if not isinstance(d,dict):return jsonify(error='Solicitud no válida'),400
+ for k in ('product','manufacturer','model','question'):
+  if not isinstance(d.get(k),str) or not d[k].strip():return jsonify(error='Completa producto, fabricante, modelo y consulta'),400
+ if len(d['question'])>350:return jsonify(error='Consulta demasiado larga'),400
+ model=d['model'].strip().upper();q=norm(d['question'])
+ if model not in MODELS or norm(d['manufacturer'])!='huawei' or norm(d['product']) not in ('inversor','inverter'):
+  return jsonify(status='unverified',answer='No hay ficha aprobada para el fabricante o modelo seleccionado.',source=None)
+ # Safety: never claim an alarm code is defined in the general user manual.
+ if re.search(r'\b(error|alarma|alarm|codigo|fault)\b',q):
+  return jsonify(status='partial',answer='Este manual remite a la «Referencia de alarmas del inversor». No puedo confirmar aquí el significado del código indicado.',source={'manual':MANUAL,'page':83,'pdf_page':90,'section':'8.3 Resolución de problemas'},unverified='Diagnóstico del código de error')
+ if 'potencia' in q or 'power' in q or 'watt' in q:
+  if ('entrada' in q or 'input' in q or 'fotovoltaica' in q) and ('maxima' in q or 'recomendada' in q):key='potencia_entrada_cc_recomendada'
+  elif 'activa' in q and ('maxima' in q or 'max' in q):key='potencia_activa_maxima'
+  elif any(t in q for t in ('aparente','modo isla','respaldo')):
+   return jsonify(status='unverified',answer='La consulta requiere precisar el parámetro y las condiciones. No extrapolo desde la potencia nominal.',source=None)
+  else:key='potencia_salida_nominal'
+  label,page=LABELS[key];value=SPECS[key][model]
+  return jsonify(status='documented',answer=f'{model}: {label.lower()} = {value}.',source=source(page),parameter=key,value=value)
+ if ('corriente' in q or 'intensidad' in q or 'current' in q) and ('salida' in q or 'output' in q) and ('max' in q or 'maxima' in q):
+  key='corriente_salida_maxima';label,page=LABELS[key];value=SPECS[key][model]
+  return jsonify(status='documented',answer=f'{model}: {label.lower()} = {value}.',source=source(page),parameter=key,value=value)
+ for key,terms in [('ip',('ip66','proteccion ip','grado ip')),('mppt',('mppt','seguidores')),('tension_cc',('tension maxima de entrada','voltaje maximo de entrada','max dc voltage'))]:
+  if any(t in q for t in terms):
+   label,value,page=SHARED[key]
+   return jsonify(status='documented',answer=f'{model}: {label.lower()} = {value}.',source=source(page),parameter=key,value=value)
+ return jsonify(status='unverified',answer='No encuentro una ficha verificada para esta pregunta. No puedo confirmar la respuesta con los datos estructurados disponibles.',source=None,next_step='Consulta el manual original o contacta con soporte técnico.')
